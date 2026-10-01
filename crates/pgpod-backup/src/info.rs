@@ -89,6 +89,26 @@ pub enum BackupType {
     Incr,
 }
 
+impl BackupType {
+    /// The value `pgbackrest backup --type=` takes.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Diff => "diff",
+            Self::Incr => "incr",
+        }
+    }
+}
+
+/// Slack a scheduled full is allowed, so a timer's randomized delay does
+/// not push every full back a whole period. See
+/// [`StanzaInfo::scheduled_backup_type`].
+pub const SCHEDULE_SLACK_SECS: u64 = 3600;
+
+// Slack near the shortest accepted period makes every scheduled run a full:
+// found on a test VM with `fullEvery: 1h`, before that was refused.
+const _: () = assert!(SCHEDULE_SLACK_SECS * 4 <= pgpod_core::MIN_FULL_EVERY_SECS);
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Backup {
     /// pgBackRest's label, e.g. `20260904-020000F`. This is what
@@ -202,6 +222,41 @@ impl StanzaInfo {
             .max_by_key(|d| d.id)
             .map(|d| d.version.as_str())
             .filter(|v| !v.is_empty())
+    }
+
+    /// What a scheduled run should take: `full` when the newest full on
+    /// the current database is at least `full_every` old, or there is none;
+    /// `incr` otherwise (ADR 08 §3).
+    ///
+    /// Age is measured from the full's *start* and with
+    /// [`SCHEDULE_SLACK_SECS`] of slack. A timer firing daily at 02:00 with
+    /// a randomized delay, measured end-to-start without slack, would see
+    /// a 7-day-old full as six days and twenty-three hours old and push
+    /// every full a day later each week.
+    ///
+    /// Only fulls on the current database count: after a major upgrade
+    /// the old version's fulls cannot be the base of an incremental, and
+    /// counting them would skip the full the new version needs.
+    pub fn scheduled_backup_type(&self, now_unix: i64, full_every_secs: u64) -> BackupType {
+        let current = self.db.iter().map(|d| d.id).max();
+        let newest_full = self
+            .backup
+            .iter()
+            .filter(|b| b.backup_type == BackupType::Full)
+            .filter(|b| current.is_none_or(|id| b.database.id == id))
+            .map(|b| b.timestamp.start)
+            .max();
+        match newest_full {
+            None => BackupType::Full,
+            Some(start) => {
+                let age = now_unix.saturating_sub(start).max(0) as u64;
+                if age + SCHEDULE_SLACK_SECS >= full_every_secs {
+                    BackupType::Full
+                } else {
+                    BackupType::Incr
+                }
+            }
+        }
     }
 
     pub fn backup_for_target(&self, at: Option<DateTime<Utc>>) -> Option<Backup> {
@@ -420,5 +475,66 @@ mod tests {
         let b = &s.backups_oldest_first()[0];
         assert_eq!(s.version_of(b), None);
         assert_eq!(s.current_version(), None);
+    }
+
+    const DAY: i64 = 24 * 3600;
+    const WEEK: u64 = 7 * 24 * 3600;
+
+    fn with_backups(backups: &str) -> StanzaInfo {
+        let json = format!(
+            r#"[{{"name":"mydb","archive":[],
+                 "db":[{{"id":1,"version":"17","system-id":1}},{{"id":2,"version":"18","system-id":2}}],
+                 "backup":[{backups}]}}]"#
+        );
+        stanza(&json, "mydb").unwrap().unwrap()
+    }
+
+    fn b(label: &str, kind: &str, start: i64, db: u32) -> String {
+        format!(
+            r#"{{"label":"{label}","type":"{kind}","database":{{"id":{db}}},
+                "timestamp":{{"start":{start},"stop":{}}}}}"#,
+            start + 600
+        )
+    }
+
+    #[test]
+    fn an_empty_repository_gets_a_full() {
+        assert_eq!(
+            with_backups("").scheduled_backup_type(10 * DAY, WEEK),
+            BackupType::Full
+        );
+    }
+
+    #[test]
+    fn incrementals_until_the_full_is_a_period_old() {
+        let s = with_backups(&[b("F", "full", 0, 2), b("I", "incr", DAY, 2)].join(","));
+        assert_eq!(s.scheduled_backup_type(3 * DAY, WEEK), BackupType::Incr);
+        assert_eq!(s.scheduled_backup_type(7 * DAY, WEEK), BackupType::Full);
+    }
+
+    #[test]
+    fn a_randomized_timer_delay_does_not_slip_the_full_a_day() {
+        // The full started at 02:14; seven days later the timer fires at
+        // 02:03. Without slack that reads as "not yet", and the full lands
+        // on day 8 — then day 9 the week after.
+        let s = with_backups(&b("F", "full", 14 * 60, 2));
+        assert_eq!(
+            s.scheduled_backup_type(7 * DAY + 3 * 60, WEEK),
+            BackupType::Full
+        );
+    }
+
+    #[test]
+    fn incrementals_and_diffs_never_count_as_the_full() {
+        // pgBackRest's default type is incr. A schedule that only ever
+        // took that would keep its first full, and all WAL since, forever.
+        let s = with_backups(&[b("F", "full", 0, 2), b("I", "incr", 6 * DAY, 2)].join(","));
+        assert_eq!(s.scheduled_backup_type(8 * DAY, WEEK), BackupType::Full);
+    }
+
+    #[test]
+    fn a_full_from_before_a_major_upgrade_does_not_count() {
+        let s = with_backups(&b("F", "full", 6 * DAY, 1));
+        assert_eq!(s.scheduled_backup_type(7 * DAY, WEEK), BackupType::Full);
     }
 }

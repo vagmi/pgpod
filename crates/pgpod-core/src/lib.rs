@@ -17,8 +17,8 @@ mod spec;
 mod upgrade;
 
 pub use backup::{
-    BACKUP_SPEC_ENV, BackupJobSpec, BackupSpec, Destination, RetentionMode,
-    SECRET_OBJECT_STORE_PREFIX,
+    BACKUP_SPEC_ENV, BackupJobSpec, BackupSchedule, BackupSpec, Destination, MIN_FULL_EVERY_SECS,
+    RetentionMode, SECRET_OBJECT_STORE_PREFIX,
 };
 pub use duration::{HumanDuration, ParseDurationError};
 pub use ids::{ClusterId, InstanceId, ParseInstanceIdError, PoolerId};

@@ -131,15 +131,30 @@ fn a_local_repository_example_names_the_volume_it_needs() {
 fn every_example_keeps_deletion_opt_in() {
     // ADR 01 §6, kept by ADR 04: retention only deletes under `enforce`.
     // An example shipping `enforce` would teach operators to turn on
-    // destructive behaviour by copy-paste.
+    // destructive behaviour by copy-paste — except where the manifest
+    // could not be accepted without it: a schedule (ADR 08 §4).
     for (path, m) in parsed() {
+        if m.spec.backup.schedule.is_some() {
+            continue;
+        }
         assert_eq!(
             m.spec.backup.retention_mode,
             pgpod_core::RetentionMode::Report,
-            "{} ships a retentionMode other than `report`",
+            "{} ships a retentionMode other than `report` without a schedule \
+             that requires it",
             path.display()
         );
     }
+}
+
+#[test]
+fn some_example_demonstrates_a_schedule() {
+    assert!(
+        parsed()
+            .iter()
+            .any(|(_, m)| m.spec.backup.schedule.is_some()),
+        "no example shows spec.backup.schedule"
+    );
 }
 
 #[test]

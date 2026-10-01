@@ -16,4 +16,6 @@ mod info;
 
 pub use config::{CONFIG_FILE, MAX_REPOSITORIES, PgBackRestConfig, RepoKind, Repository};
 pub use error::Error;
-pub use info::{ArchiveInfo, Backup, BackupType, StanzaInfo, Status, parse_info, stanza};
+pub use info::{
+    ArchiveInfo, Backup, BackupType, SCHEDULE_SLACK_SECS, StanzaInfo, Status, parse_info, stanza,
+};

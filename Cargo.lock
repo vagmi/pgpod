@@ -983,7 +983,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pgpod-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-backup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "pgpod-core",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "nix",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-pg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pgpod-core",
  "serde",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-pooler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "md-5",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pgpod-core",
  "refinery",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "pgpod-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures",
  "nix",

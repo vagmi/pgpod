@@ -15,7 +15,8 @@ use pgpod_backup::PgBackRestConfig;
 use pgpod_core::{Bootstrap, InstanceSpec, Secret, container};
 use pgpod_pg::{
     AppDatabase, ArchiveMode, BootstrapRoles, HbaConfig, INCLUDE_DIR_LINE, InitdbOptions,
-    MANAGED_CONF_FILE, ManagedConf, PWFILE_PATH, RecoveryConf, USER_CONF_FILE, render_user_conf,
+    MANAGED_CONF_FILE, ManagedConf, PWFILE_PATH, RecoveryConf, USER_CONF_FILE, WalCompression,
+    render_user_conf,
 };
 
 use crate::psql;
@@ -210,6 +211,7 @@ pub fn render_config(spec: &InstanceSpec) -> Result<()> {
 
     let managed = ManagedConf::primary(spec.port)
         .with_archive(archive)
+        .with_wal_compression(wal_compression())
         .with_recovery(recovery)
         .with_shared_preload_libraries(spec.shared_preload_libraries.clone());
 
@@ -230,6 +232,27 @@ pub fn render_config(spec: &InstanceSpec) -> Result<()> {
 
     info!("configuration rendered");
     Ok(())
+}
+
+/// The best `wal_compression` this image's PostgreSQL accepts (ADR 08 §1).
+///
+/// Asked of the image rather than inferred from the manifest: the build
+/// flags are what decide it, and a guess the binary rejects is an instance
+/// that refuses to start. A probe that fails falls back to `on`, which
+/// every major accepts — compression is worth having, not worth an outage.
+fn wal_compression() -> WalCompression {
+    let probe = crate::upgrade::pg_config("--version")
+        .and_then(|v| Ok((v, crate::upgrade::pg_config("--configure")?)));
+    match probe {
+        Ok((version, configure)) => {
+            let major = pgpod_core::major_label(&version).unwrap_or_default();
+            WalCompression::for_build(&major, &configure)
+        }
+        Err(e) => {
+            warn!("could not probe pg_config, using wal_compression = on: {e:#}");
+            WalCompression::Pglz
+        }
+    }
 }
 
 /// Render `pgbackrest.conf` into the volume.

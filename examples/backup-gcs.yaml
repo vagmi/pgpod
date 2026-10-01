@@ -72,8 +72,7 @@ spec:
     # tool that silently deletes backups has to earn that trust first.
     retentionMode: report
 
-# Not supported yet, and deliberately absent rather than ignored: pgpod
-# rejects unknown manifest fields, so a `schedule:` here would fail at
-# `apply` rather than silently never running. Scheduled backups arrive
-# with the daemon in Phase 4 (ROADMAP.md); until then `pgpod backup` is
-# something you run, or put in a systemd timer.
+# Unattended backups: see examples/backup-scheduled.yaml. A schedule is a
+# systemd --user timer that pgpod installs at `apply`, and it requires
+# `retentionMode: enforce` — scheduled backups nothing expires fill the
+# disk (ADR 08).

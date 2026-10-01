@@ -16,8 +16,9 @@ mod roles;
 mod upgrade;
 
 pub use conf::{
-    ArchiveMode, INCLUDE_DIR_LINE, MANAGED_CONF_FILE, ManagedConf, RESERVED_PARAMETERS,
-    RecoveryConf, StandbyConf, USER_CONF_FILE, archive_command, render_user_conf, restore_command,
+    ArchiveMode, INCLUDE_DIR_LINE, MANAGED_CONF_FILE, MAX_SLOT_WAL_KEEP_SIZE, ManagedConf,
+    RESERVED_PARAMETERS, RecoveryConf, StandbyConf, USER_CONF_FILE, WalCompression,
+    archive_command, render_user_conf, restore_command,
 };
 pub use hba::{AuthMethod, HbaConfig};
 pub use initdb::{DataChecksums, InitdbOptions, PWFILE_PATH};

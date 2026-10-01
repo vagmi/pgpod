@@ -156,6 +156,57 @@ impl ClusterManifest {
             return Err(ManifestError::ImageName);
         }
         self.validate_destinations()?;
+        self.validate_schedule()?;
+        Ok(())
+    }
+
+    /// ADR 08 §4: a schedule is only accepted with retention that deletes.
+    ///
+    /// Scheduled backups with nothing expiring them is a disk-full event
+    /// on a calendar — the repository grows by a backup and a day of WAL
+    /// every run, unattended by definition. pgpod will not accept that
+    /// configuration, and it will not quietly turn deletion on either
+    /// (ADR 01 §6): the operator writes `enforce` themselves.
+    fn validate_schedule(&self) -> Result<(), ManifestError> {
+        let backup = &self.spec.backup;
+        let Some(schedule) = &backup.schedule else {
+            return Ok(());
+        };
+        let fail = |msg: String| Err(ManifestError::Schedule(msg));
+
+        if !backup.is_enabled() {
+            return fail("there are no spec.backup.destinations to back up to".into());
+        }
+        if backup.retention.is_none() || backup.retention_mode != crate::RetentionMode::Enforce {
+            return fail(
+                "a schedule needs spec.backup.retention and `retentionMode: enforce` — \
+                 scheduled backups that nothing expires fill the repository's disk \
+                 (ADR 08 §4)"
+                    .into(),
+            );
+        }
+
+        let calendar = schedule.calendar.trim();
+        if calendar.is_empty() {
+            return fail("calendar is empty — try `daily` or `*-*-* 02:00:00`".into());
+        }
+        // The expression is written into a unit file. A newline would let
+        // a manifest add arbitrary directives to it.
+        if calendar.chars().any(char::is_control) {
+            return fail(format!(
+                "calendar {calendar:?} contains a control character"
+            ));
+        }
+        if schedule.full_every.as_secs() < crate::MIN_FULL_EVERY_SECS {
+            return fail(format!(
+                "fullEvery {} is shorter than a day. pgBackRest's retention counts \
+                 whole days, and the scheduler allows an hour of slack for the \
+                 timer's randomized delay — at a shorter period every run would \
+                 be a full backup. Use `--type full` from your own timer if that \
+                 is what you want.",
+                schedule.full_every
+            ));
+        }
         Ok(())
     }
 
@@ -564,6 +615,9 @@ pub enum ManifestError {
 
     #[error("spec.backup.destinations: {0}")]
     Destination(String),
+
+    #[error("spec.backup.schedule: {0}")]
+    Schedule(String),
 }
 
 #[cfg(test)]
@@ -701,6 +755,85 @@ spec:
             crate::RetentionMode::Report,
             "retention must not delete until an operator opts in"
         );
+    }
+
+    fn scheduled(backup_tail: &str) -> String {
+        format!(
+            r#"
+apiVersion: pgpod/v1
+kind: Cluster
+metadata:
+  name: mydb
+spec:
+  imageName: postgres:18
+  backup:
+    destinations:
+      - url: gs://pgpod-backups/prod
+{backup_tail}"#
+        )
+    }
+
+    #[test]
+    fn a_schedule_parses_with_a_weekly_full_by_default() {
+        let yaml = scheduled(
+            "    retention: 14d\n    retentionMode: enforce\n    schedule:\n      calendar: daily\n",
+        );
+        let m = ClusterManifest::from_yaml(&yaml).unwrap();
+        let s = m.spec.backup.schedule.unwrap();
+        assert_eq!(s.calendar, "daily");
+        assert_eq!(s.full_every.as_secs(), 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn a_schedule_without_enforced_retention_is_refused() {
+        // ADR 08 §4: the unbounded configuration cannot be expressed, and
+        // pgpod does not turn deletion on behind the operator's back.
+        for tail in [
+            "    schedule:\n      calendar: daily\n",
+            "    retention: 14d\n    schedule:\n      calendar: daily\n",
+            "    retentionMode: enforce\n    schedule:\n      calendar: daily\n",
+        ] {
+            let err = ClusterManifest::from_yaml(&scheduled(tail)).unwrap_err();
+            assert!(
+                matches!(err, ManifestError::Schedule(_)),
+                "{tail:?} gave {err}"
+            );
+            assert!(err.to_string().contains("enforce"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_schedule_cannot_inject_unit_file_directives() {
+        let yaml = scheduled(
+            "    retention: 14d\n    retentionMode: enforce\n    schedule:\n      calendar: \"daily\\nExecStartPre=/bin/sh\"\n",
+        );
+        assert!(matches!(
+            ClusterManifest::from_yaml(&yaml),
+            Err(ManifestError::Schedule(_))
+        ));
+    }
+
+    #[test]
+    fn a_schedule_needs_somewhere_to_back_up_to() {
+        let yaml = MINIMAL.replace(
+            "spec:",
+            "spec:\n  backup:\n    retention: 14d\n    retentionMode: enforce\n    schedule:\n      calendar: daily",
+        );
+        assert!(matches!(
+            ClusterManifest::from_yaml(&yaml),
+            Err(ManifestError::Schedule(_))
+        ));
+    }
+
+    #[test]
+    fn full_every_is_a_period_not_a_frequency() {
+        let yaml = scheduled(
+            "    retention: 14d\n    retentionMode: enforce\n    schedule:\n      calendar: hourly\n      fullEvery: 1h\n",
+        );
+        assert!(matches!(
+            ClusterManifest::from_yaml(&yaml),
+            Err(ManifestError::Schedule(_))
+        ));
     }
 
     #[test]

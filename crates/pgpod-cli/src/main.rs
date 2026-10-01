@@ -8,7 +8,9 @@ mod doctor;
 mod output;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use pgpod_backup::BackupType;
+use pgpod_control::BackupKind;
 use pgpod_core::PathLayout;
 
 use crate::output::{CommandOutput, OutputFormat};
@@ -120,6 +122,14 @@ enum Command {
         /// and returns.
         #[arg(long, default_value_t = 3600)]
         wait: u64,
+        /// Backup type. Omitted, pgBackRest takes an incremental, or a full
+        /// when there is nothing to be incremental against.
+        #[arg(long = "type", value_enum, conflicts_with = "scheduled")]
+        backup_type: Option<BackupTypeArg>,
+        /// Decide the type from spec.backup.schedule.fullEvery, as the
+        /// backup timer does. Run by `pgpod-backup@<cluster>.timer`.
+        #[arg(long)]
+        scheduled: bool,
     },
 
     /// List the backups that are actually restorable.
@@ -210,6 +220,24 @@ enum Command {
     },
 }
 
+/// `pgpod backup --type`, in pgBackRest's spelling.
+#[derive(Clone, Copy, ValueEnum)]
+enum BackupTypeArg {
+    Full,
+    Diff,
+    Incr,
+}
+
+impl From<BackupTypeArg> for BackupType {
+    fn from(t: BackupTypeArg) -> Self {
+        match t {
+            BackupTypeArg::Full => Self::Full,
+            BackupTypeArg::Diff => Self::Diff,
+            BackupTypeArg::Incr => Self::Incr,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum VolumeCommand {
     /// Print the host path of an instance's volume.
@@ -244,6 +272,10 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .with_writer(std::io::stderr)
+        // Colour only for a terminal. Under systemd — the daemon unit and
+        // the backup timer — stderr is the journal, where escape codes
+        // arrive as literal `[2m` noise in every line.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
     let cli = Cli::parse();
@@ -284,8 +316,18 @@ async fn main() -> Result<()> {
             emit(commands::pooler_delete(&pooler).await?, format)
         }
         Command::Status { cluster } => emit(commands::status(cluster).await?, format),
-        Command::Backup { cluster, wait } => {
-            emit(commands::backup(&cluster, wait).await?, format)
+        Command::Backup {
+            cluster,
+            wait,
+            backup_type,
+            scheduled,
+        } => {
+            let kind = match (scheduled, backup_type) {
+                (true, _) => BackupKind::Scheduled,
+                (false, Some(t)) => BackupKind::Type(t.into()),
+                (false, None) => BackupKind::Default,
+            };
+            emit(commands::backup(&cluster, kind, wait).await?, format)
         }
         Command::Backups { cluster } => emit(commands::backups(&cluster).await?, format),
         Command::Restore {

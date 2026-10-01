@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pgpod_control::{
-    ApplyOptions, ApplyReport, BackupReport, ClusterStatus, DaemonLock, DeleteReport, Pgpod,
-    PoolerReport, RestoreReport, ResumeOptions, ResumeReport, UpgradeOptions, UpgradeReport,
+    ApplyOptions, ApplyReport, BackupKind, BackupReport, ClusterStatus, DaemonLock, DeleteReport,
+    Pgpod, PoolerReport, RestoreReport, ResumeOptions, ResumeReport, UpgradeOptions, UpgradeReport,
 };
 use pgpod_core::{ClusterId, InstanceId, Manifest, PoolerId};
 use pgpod_runtime::ExecSpec;
@@ -31,6 +31,15 @@ impl CommandOutput for ApplyReport {
                 "  {}  container {}  volume {}\n    {}\n",
                 i.instance, i.container, i.volume, i.connection_uri
             ));
+        }
+        if let Some(sched) = &self.schedule {
+            out.push_str(&format!(
+                "\n  backups:  {} ({})\n",
+                sched.timer, sched.calendar
+            ));
+            if let Some(next) = &sched.next_run {
+                out.push_str(&format!("            next run {next}\n"));
+            }
         }
         out.push_str(&format!("\nConnect with:  pgpod psql {}\n", self.cluster));
         out
@@ -129,10 +138,12 @@ impl CommandOutput for BackupReport {
     }
 }
 
-pub async fn backup(cluster: &str, wait_secs: u64) -> Result<BackupReport> {
+pub async fn backup(cluster: &str, kind: BackupKind, wait_secs: u64) -> Result<BackupReport> {
     let id = ClusterId::new(cluster.to_string())?;
     let pgpod = Pgpod::open()?;
-    Ok(pgpod.backup(&id, Duration::from_secs(wait_secs)).await?)
+    Ok(pgpod
+        .backup_with(&id, kind, Duration::from_secs(wait_secs))
+        .await?)
 }
 
 /// The backups pgBackRest holds, oldest first.
@@ -397,6 +408,9 @@ impl CommandOutput for DeleteReport {
         }
         for v in &self.volumes_retained {
             out.push_str(&format!("  kept volume {v} (data intact)\n"));
+        }
+        if let Some(t) = &self.timer_removed {
+            out.push_str(&format!("  stopped and removed backup timer {t}\n"));
         }
         if !self.volumes_retained.is_empty() {
             out.push_str(

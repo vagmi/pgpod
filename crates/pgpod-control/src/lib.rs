@@ -8,6 +8,7 @@ mod daemon;
 mod names;
 mod password;
 mod pooler;
+mod schedule;
 mod status;
 mod upgrade;
 
@@ -23,13 +24,14 @@ use pgpod_runtime::{
     ContainerSpec, ExecSpec, Mount, PodmanClient, PortPublish, SecretMount, VolumeInfo,
 };
 
-pub use backup::{BackupReport, RestoreReport};
+pub use backup::{BackupKind, BackupReport, RestoreReport};
 pub use daemon::{
     ClusterResume, DEFAULT_RESUME_WAIT, DaemonLock, DaemonState, ResumeAction, ResumeCounts,
     ResumeOptions, ResumeReport, UnitResume, recorded_host_ports,
 };
 pub use names::{LABEL_CLUSTER, LABEL_INSTANCE, LABEL_POOLER, SecretNames};
 pub use pooler::{PoolSummary, PoolerHold, PoolerReport};
+pub use schedule::{ScheduleSummary, ScheduleUnits};
 pub use status::{ClusterStatus, InstanceStatus, PoolerStatus};
 pub use upgrade::{UpgradeOptions, UpgradeReport};
 
@@ -73,6 +75,9 @@ pub enum Error {
 
     #[error("could not allocate a host port: {0}")]
     PortAllocation(String),
+
+    #[error("scheduled backups: {0}")]
+    Schedule(String),
 
     #[error("instance {instance} did not become ready within {seconds}s\n{detail}")]
     NotReady {
@@ -215,6 +220,9 @@ pub struct ApplyReport {
     pub generation: i64,
     pub created: bool,
     pub instances: Vec<InstanceSummary>,
+    /// The backup timer, when `spec.backup.schedule` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSummary>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -239,6 +247,9 @@ pub struct DeleteReport {
     /// Poolers still fronting this cluster, which are now pointed at an
     /// instance that is not running.
     pub poolers: Vec<String>,
+    /// The backup timer that was stopped and removed, if there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timer_removed: Option<String>,
 }
 
 impl Pgpod {
@@ -305,6 +316,15 @@ impl Pgpod {
         let cluster = manifest.cluster_id()?;
         self.validate_parameters(manifest)?;
 
+        // Before anything is created: a calendar systemd rejects, or no
+        // user manager to run the timer, is a refusal now rather than a
+        // schedule discovered missing when the disk fills (ADR 08 §3).
+        let units = ScheduleUnits::from_env()?;
+        let next_run = match &manifest.spec.backup.schedule {
+            Some(schedule) => Some(units.preflight(schedule).await?),
+            None => None,
+        };
+
         let agent = self.agent_binary()?;
 
         let existed = self.registry.cluster(&cluster)?.is_some();
@@ -356,17 +376,25 @@ impl Pgpod {
         //
         // Only the recorded half is wrapped. Everything above deliberately
         // writes nothing, so a refusal there leaves no row to correct.
-        let summaries = match self
-            .apply_recorded(
-                manifest,
-                &cluster,
-                bootstrap,
-                options,
-                &agent,
-                desired_image_id,
-            )
-            .await
-        {
+        let applied = async {
+            let summaries = self
+                .apply_recorded(
+                    manifest,
+                    &cluster,
+                    bootstrap,
+                    options,
+                    &agent,
+                    desired_image_id,
+                )
+                .await?;
+            // After the instances, so the first scheduled run never fires
+            // at a cluster that is still being created.
+            let schedule = self
+                .apply_schedule(&units, manifest, &cluster, next_run)
+                .await?;
+            Ok::<_, Error>((summaries, schedule))
+        };
+        let (summaries, schedule) = match applied.await {
             Ok(summaries) => summaries,
             Err(e) => {
                 self.record_apply_failure(&cluster, &e);
@@ -383,7 +411,45 @@ impl Pgpod {
             generation,
             created: !existed,
             instances: summaries,
+            schedule,
         })
+    }
+
+    /// Install, update or remove the cluster's backup timer to match the
+    /// manifest.
+    async fn apply_schedule(
+        &self,
+        units: &ScheduleUnits,
+        manifest: &ClusterManifest,
+        cluster: &ClusterId,
+        next_run: Option<Option<String>>,
+    ) -> Result<Option<ScheduleSummary>> {
+        let Some(schedule) = &manifest.spec.backup.schedule else {
+            // A schedule removed from the manifest stops here. A cluster
+            // that never had one touches no file and runs no systemctl.
+            if units.remove(cluster).await? {
+                self.registry.record_event(
+                    cluster.as_str(),
+                    None,
+                    "info",
+                    "backup schedule removed",
+                )?;
+            }
+            return Ok(None);
+        };
+        units.install(cluster, schedule).await?;
+        let timer = ScheduleUnits::timer_name(cluster);
+        self.registry.record_event(
+            cluster.as_str(),
+            None,
+            "info",
+            &format!("backup schedule installed: {timer} ({})", schedule.calendar),
+        )?;
+        Ok(Some(ScheduleSummary {
+            timer,
+            calendar: schedule.calendar.clone(),
+            next_run: next_run.flatten(),
+        }))
     }
 
     /// The half of `apply` that runs once the cluster has been recorded.
@@ -655,6 +721,10 @@ impl Pgpod {
                 // the agent reads credentials from an indexed mount.
                 .map(|d| d.sanitized())
                 .collect(),
+            // Host-side: a timer, not anything the instance renders. Left
+            // in, a schedule change would diverge the spec and demand a
+            // recreate for something no container cares about (ADR 08 §3).
+            schedule: None,
             ..manifest.spec.backup.clone()
         };
         let archive_command = backup
@@ -1246,6 +1316,16 @@ impl Pgpod {
             )));
         }
 
+        // First: a timer firing at a cluster mid-delete would start a
+        // backup job against a container that is about to disappear. Gone
+        // on a plain delete too — a stopped cluster cannot be backed up,
+        // and a later `apply` puts the timer back from the manifest.
+        let timer = ScheduleUnits::timer_name(cluster);
+        let timer_removed = ScheduleUnits::from_env()?
+            .remove(cluster)
+            .await?
+            .then_some(timer);
+
         let mut containers_removed = Vec::new();
         let mut volumes_removed = Vec::new();
         let mut volumes_retained = Vec::new();
@@ -1351,6 +1431,7 @@ impl Pgpod {
             volumes_removed,
             volumes_retained,
             poolers,
+            timer_removed,
         })
     }
 }

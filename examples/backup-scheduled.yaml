@@ -1,0 +1,50 @@
+# A cluster that backs itself up every night to Google Cloud Storage.
+#
+# `apply` installs a systemd --user timer, pgpod-backup@demo-scheduled.timer,
+# that runs `pgpod backup demo-scheduled --scheduled`. pgpod is not involved
+# between runs: the daemon can be down and the backup still happens, and a
+# run missed while the host was off happens at the next boot (ADR 08 §3).
+#
+#   pgpod apply -f examples/backup-scheduled.yaml
+#   systemctl --user list-timers 'pgpod-backup@*'
+#   journalctl --user -u pgpod-backup@demo-scheduled.service
+#   systemctl --user start pgpod-backup@demo-scheduled.service   # run it now
+#
+# Needs linger (`loginctl enable-linger <user>`), or there is no user
+# manager to run the timer between logins. `pgpod apply` refuses the
+# schedule if it cannot reach one.
+#
+# Credentials work as in examples/backup-gcs.yaml: none at all on GCE.
+apiVersion: pgpod/v1
+kind: Cluster
+metadata:
+  name: demo-scheduled
+spec:
+  imageName: docker.io/library/postgres:18
+
+  bootstrap:
+    initdb:
+      database: appdb
+      owner: app
+
+  backup:
+    destinations:
+      - url: gs://pgpod-backups/prod
+
+    schedule:
+      # A systemd OnCalendar= expression, in the host's timezone unless it
+      # names one. `systemd-analyze calendar '<expr>'` shows what it means;
+      # `apply` runs exactly that and refuses what systemd refuses.
+      calendar: "*-*-* 02:00:00"
+      # A full backup when the newest one is this old, an incremental
+      # otherwise. pgBackRest only ever expires *full* backups (and the WAL
+      # older than them), so without periodic fulls nothing would expire.
+      fullEvery: 7d
+
+    # Required with a schedule, and this is the one place an example says
+    # `enforce`: pgpod refuses scheduled backups that nothing expires,
+    # because that configuration fills the repository's disk on a
+    # calendar. pgBackRest keeps every full backup needed to restore to any
+    # point in the last 14 days, and the WAL those need; older goes.
+    retention: 14d
+    retentionMode: enforce

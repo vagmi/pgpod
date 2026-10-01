@@ -175,6 +175,46 @@ pub struct BackupSpec {
     /// them drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+
+    /// When to take backups unattended, as a `systemd --user` timer
+    /// (ADR 08 §3).
+    ///
+    /// Host-side only: the instance never sees it, so changing a schedule
+    /// rewrites a timer and never recreates a container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<BackupSchedule>,
+}
+
+/// `spec.backup.schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct BackupSchedule {
+    /// A systemd `OnCalendar=` expression, e.g. `*-*-* 02:00:00` or
+    /// `daily`. Checked with `systemd-analyze calendar` at `apply`.
+    pub calendar: String,
+
+    /// How old the newest full backup may get before the next scheduled
+    /// run takes a full instead of an incremental.
+    ///
+    /// Not optional in effect: pgBackRest's default type is `incr`, and
+    /// time-based retention only expires *full* backups. A schedule with
+    /// no periodic full keeps the first full — and every WAL segment since
+    /// — forever (ADR 08, Context).
+    #[serde(default = "default_full_every")]
+    pub full_every: crate::HumanDuration,
+}
+
+/// The shortest `fullEvery` a schedule accepts: one day.
+///
+/// pgBackRest's time-based retention counts whole days, so a shorter period
+/// buys nothing there, and the scheduler's slack for the timer's randomized
+/// delay would turn every run into a full at a period close to it
+/// (`pgpod_backup::SCHEDULE_SLACK_SECS`).
+pub const MIN_FULL_EVERY_SECS: u64 = 24 * 3600;
+
+fn default_full_every() -> crate::HumanDuration {
+    crate::HumanDuration::from_secs(7 * 24 * 3600)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

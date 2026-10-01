@@ -112,11 +112,80 @@ pub enum ArchiveMode {
     On { command: String },
 }
 
+/// How PostgreSQL compresses full-page images written into WAL.
+///
+/// Not the archive's compression — pgBackRest compresses archived segments
+/// with zstd regardless. This shrinks what reaches `pg_wal`, and so how
+/// many segments a workload produces in the first place (ADR 08 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCompression {
+    /// PostgreSQL's built-in compressor, rendered as `on`: the one value
+    /// every supported major accepts.
+    Pglz,
+    Lz4,
+    Zstd,
+}
+
+impl WalCompression {
+    /// The best method an image's PostgreSQL accepts.
+    ///
+    /// `major` is `pg_config --version` reduced by
+    /// [`pgpod_core::major_label`]; `configure` is `pg_config --configure`.
+    ///
+    /// Both are needed. lz4 and zstd became `wal_compression` values in 15,
+    /// but a 14 built `--with-lz4` exists — lz4 arrived there for TOAST —
+    /// and rejects `wal_compression = lz4` at startup. A 15 built without
+    /// either rejects both. The build flags decide which methods exist;
+    /// the major decides whether `wal_compression` may name them.
+    ///
+    /// lz4 ahead of zstd: this compresses on the write path of every
+    /// transaction that first dirties a page after a checkpoint, where
+    /// lz4 is the cheaper of the two.
+    pub fn for_build(major: &str, configure: &str) -> Self {
+        let modern = major
+            .split('.')
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| m >= 15);
+        if !modern {
+            return Self::Pglz;
+        }
+        // Flags arrive shell-quoted, one per word: `'--with-lz4'`. Matching
+        // whole words keeps a hypothetical `--with-lz4-foo` from counting.
+        let has = |flag: &str| {
+            configure
+                .split_whitespace()
+                .any(|w| w.trim_matches('\'') == flag)
+        };
+        if has("--with-lz4") {
+            Self::Lz4
+        } else if has("--with-zstd") {
+            Self::Zstd
+        } else {
+            Self::Pglz
+        }
+    }
+
+    fn as_setting(self) -> &'static str {
+        match self {
+            Self::Pglz => "on",
+            Self::Lz4 => "lz4",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
+/// `max_slot_wal_keep_size`: how much WAL a lagging slot may hold on the
+/// primary before PostgreSQL invalidates it. The standby then falls back to
+/// the archive rather than the primary filling its disk (ADR 02 §1).
+pub const MAX_SLOT_WAL_KEEP_SIZE: &str = "4GB";
+
 /// Everything the managed config file depends on.
 #[derive(Debug, Clone)]
 pub struct ManagedConf {
     pub port: u16,
     pub archive: ArchiveMode,
+    pub wal_compression: WalCompression,
     pub shared_preload_libraries: Vec<String>,
     /// Rendered on a standby; `None` on a primary.
     pub standby: Option<StandbyConf>,
@@ -152,6 +221,9 @@ impl ManagedConf {
         Self {
             port,
             archive: ArchiveMode::Off,
+            // The safe default when nobody has probed the image: every
+            // major accepts `on`.
+            wal_compression: WalCompression::Pglz,
             shared_preload_libraries: Vec::new(),
             standby: None,
             recovery: None,
@@ -165,6 +237,11 @@ impl ManagedConf {
 
     pub fn with_archive(mut self, archive: ArchiveMode) -> Self {
         self.archive = archive;
+        self
+    }
+
+    pub fn with_wal_compression(mut self, method: WalCompression) -> Self {
+        self.wal_compression = method;
         self
     }
 
@@ -197,6 +274,19 @@ impl ManagedConf {
         push(&mut out, "wal_log_hints", "on");
         push(&mut out, "max_wal_senders", "10");
         push(&mut out, "max_replication_slots", "10");
+        // Neither is reserved: nothing about recoverability depends on
+        // them, and 10-user.conf overriding them is a legitimate choice
+        // (ADR 08 §1, §2).
+        push(
+            &mut out,
+            "wal_compression",
+            quote(self.wal_compression.as_setting()),
+        );
+        push(
+            &mut out,
+            "max_slot_wal_keep_size",
+            quote(MAX_SLOT_WAL_KEEP_SIZE),
+        );
 
         out.push_str("\n# --- archiving ---\n");
         match &self.archive {
@@ -526,5 +616,81 @@ mod tests {
         for p in RESERVED_PARAMETERS {
             assert_eq!(*p, p.to_ascii_lowercase(), "{p} must be lowercase");
         }
+    }
+
+    /// What the official Debian-based image's `pg_config --configure`
+    /// looks like, trimmed to the flags that matter here.
+    const DEBIAN_18: &str = "'--build=x86_64-linux-gnu' '--with-icu' '--with-lz4' \
+                             '--with-zstd' '--with-ssl=openssl' 'build_alias=x86_64-linux-gnu'";
+
+    #[test]
+    fn wal_compression_prefers_lz4_when_the_build_has_it() {
+        assert_eq!(
+            WalCompression::for_build("18", DEBIAN_18),
+            WalCompression::Lz4
+        );
+        assert_eq!(
+            WalCompression::for_build("17", "'--with-zstd'"),
+            WalCompression::Zstd
+        );
+        assert_eq!(
+            WalCompression::for_build("15", "'--with-openssl'"),
+            WalCompression::Pglz
+        );
+    }
+
+    #[test]
+    fn wal_compression_never_names_lz4_before_15() {
+        // 14 can be built --with-lz4 (for TOAST) and still refuses
+        // `wal_compression = lz4` at startup: an instance that never comes
+        // up because pgpod picked a value the binary does not accept.
+        assert_eq!(
+            WalCompression::for_build("14", DEBIAN_18),
+            WalCompression::Pglz
+        );
+        assert_eq!(
+            WalCompression::for_build("9.6", DEBIAN_18),
+            WalCompression::Pglz
+        );
+        assert_eq!(
+            WalCompression::for_build("", DEBIAN_18),
+            WalCompression::Pglz
+        );
+    }
+
+    #[test]
+    fn wal_compression_matches_whole_flags_only() {
+        assert_eq!(
+            WalCompression::for_build("18", "'--with-lz4-something' '--without-zstd'"),
+            WalCompression::Pglz
+        );
+    }
+
+    #[test]
+    fn managed_conf_bounds_local_wal() {
+        // ADR 08: compression on by default, and a lagging slot cannot
+        // hold WAL until the disk fills.
+        let conf = ManagedConf::primary(5432).render();
+        assert_eq!(rendered_value(&conf, "wal_compression"), Some("'on'"));
+        assert_eq!(
+            rendered_value(&conf, "max_slot_wal_keep_size"),
+            Some("'4GB'")
+        );
+
+        let conf = ManagedConf::primary(5432)
+            .with_wal_compression(WalCompression::Lz4)
+            .render();
+        assert_eq!(rendered_value(&conf, "wal_compression"), Some("'lz4'"));
+    }
+
+    #[test]
+    fn wal_settings_stay_user_overridable() {
+        // Neither is load-bearing for recovery, so a CPU-bound host may
+        // turn compression off, or give slots more room.
+        for key in ["wal_compression", "max_slot_wal_keep_size"] {
+            assert!(!RESERVED_PARAMETERS.contains(&key), "{key} is reserved");
+        }
+        let user = render_user_conf(&[("wal_compression".into(), "off".into())]).unwrap();
+        assert!(user.contains("wal_compression = 'off'"), "{user}");
     }
 }

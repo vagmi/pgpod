@@ -588,7 +588,7 @@ fn elf_files(dirs: &[&Path]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn pg_config(flag: &str) -> Result<String> {
+pub(crate) fn pg_config(flag: &str) -> Result<String> {
     let out = Command::new("pg_config")
         .arg(flag)
         .output()

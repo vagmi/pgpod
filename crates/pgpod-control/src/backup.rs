@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use pgpod_backup::{Backup, StanzaInfo};
+use pgpod_backup::{Backup, BackupType, StanzaInfo};
 use pgpod_core::{ClusterId, ClusterManifest, Destination, RecoveryBootstrap, container};
 use pgpod_runtime::{ContainerSpec, Mount, SecretMount};
 
@@ -29,6 +29,20 @@ pub struct BackupReport {
     /// `full`, `diff` or `incr`, as pgBackRest chose.
     pub backup_type: Option<String>,
     pub size_bytes: Option<u64>,
+}
+
+/// Which kind of backup to ask pgBackRest for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackupKind {
+    /// pgBackRest's own default — `incr`, converted to `full` when there is
+    /// nothing to be incremental against.
+    #[default]
+    Default,
+    /// Exactly this type.
+    Type(BackupType),
+    /// Decided from the repository and `spec.backup.schedule.fullEvery`:
+    /// what the backup timer runs (ADR 08 §3).
+    Scheduled,
 }
 
 /// What `restore` did.
@@ -48,6 +62,16 @@ impl Pgpod {
     /// the repository already holds, which is one of the things pgpod's
     /// own implementation never had.
     pub async fn backup(&self, cluster: &ClusterId, wait: Duration) -> Result<BackupReport> {
+        self.backup_with(cluster, BackupKind::Default, wait).await
+    }
+
+    /// Take a backup of `cluster`, choosing its type.
+    pub async fn backup_with(
+        &self,
+        cluster: &ClusterId,
+        kind: BackupKind,
+        wait: Duration,
+    ) -> Result<BackupReport> {
         let record = self.registry.require_cluster(cluster)?;
         let manifest = record.manifest;
 
@@ -60,12 +84,48 @@ impl Pgpod {
 
         let before = self.stanza_info(cluster).await?;
 
-        self.registry
-            .record_event(cluster.as_str(), Some(1), "info", "backup started")?;
+        let backup_type = match kind {
+            BackupKind::Default => None,
+            BackupKind::Type(t) => Some(t),
+            BackupKind::Scheduled => {
+                let Some(schedule) = &manifest.spec.backup.schedule else {
+                    // The timer outlived the schedule — `apply` removes it,
+                    // so this is a hand-made unit or a race with an apply.
+                    // Refusing is safer than guessing at a type.
+                    return Err(Error::Invalid(format!(
+                        "{cluster} has no spec.backup.schedule, so a scheduled backup \
+                         has nothing to decide its type from"
+                    )));
+                };
+                let now = chrono::Utc::now().timestamp();
+                Some(match &before {
+                    Some(info) => info.scheduled_backup_type(now, schedule.full_every.as_secs()),
+                    None => BackupType::Full,
+                })
+            }
+        };
+
+        let mut args = vec!["backup".to_string()];
+        if let Some(t) = backup_type {
+            args.push(format!("--type={}", t.as_arg()));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        self.registry.record_event(
+            cluster.as_str(),
+            Some(1),
+            "info",
+            &match (kind, backup_type) {
+                (BackupKind::Scheduled, Some(t)) => {
+                    format!("scheduled backup started ({})", t.as_arg())
+                }
+                _ => "backup started".to_string(),
+            },
+        )?;
 
         let name = format!("pgpod-{cluster}-backup-{}", now_stamp());
         let out = self
-            .run_pgbackrest(&manifest, cluster, &name, &["backup"], wait)
+            .run_pgbackrest(&manifest, cluster, &name, &args, wait)
             .await?;
 
         if let Err(e) = out {
@@ -260,6 +320,11 @@ impl Pgpod {
         let mut target_manifest = source_manifest.clone();
         target_manifest.metadata.name = target.to_string();
         target_manifest.spec.image_name = restored_image;
+        // Not the schedule. A restore is as often a scratch copy as a
+        // replacement, and a scratch copy that quietly starts writing a
+        // backup a night into the repository is a cost nobody asked for.
+        // `apply` a manifest with a schedule to make it a real cluster.
+        target_manifest.spec.backup.schedule = None;
 
         let recovery = RecoveryBootstrap {
             source_stanza: source.to_string(),
