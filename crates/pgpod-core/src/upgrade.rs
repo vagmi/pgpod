@@ -198,19 +198,36 @@ pub struct UpgradeRunReport {
 /// merges stderr into the same stream, so the marker is the only reliable
 /// way to tell the return value from the narration.
 pub fn parse_report<T: serde::de::DeserializeOwned>(logs: &str) -> Result<T, String> {
-    let line = logs
+    // The marker is searched for anywhere in a line, not only at its start,
+    // and only the first JSON value after it is read. The job's stdout and
+    // stderr reach the control plane merged into one log, and an agent log
+    // line written as two `write()`s once had the report land between its
+    // halves — `pgpod-agent: pgpod-report:{...}` — which a prefix match
+    // reported as "no report" (found in CI, 2026-10-01).
+    let tail = logs
         .lines()
-        .filter_map(|l| l.trim().strip_prefix(REPORT_MARKER))
+        .filter_map(|l| l.find(REPORT_MARKER).map(|i| &l[i + REPORT_MARKER.len()..]))
         .next_back()
         .ok_or_else(|| format!("the job produced no {REPORT_MARKER} line"))?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("unreadable job report: {e}"))
+    serde_json::Deserializer::from_str(tail.trim())
+        .into_iter::<T>()
+        .next()
+        .ok_or_else(|| "empty job report".to_string())?
+        .map_err(|e| format!("unreadable job report: {e}"))
 }
 
 /// Render a report onto stdout, where the control plane will look for it.
+///
+/// Built whole and written with one `write_all`, then flushed, so the line
+/// leaves the process in one piece rather than interleaving with stderr.
 pub fn print_report<T: Serialize>(report: &T) -> Result<(), String> {
+    use std::io::Write as _;
     let json = serde_json::to_string(report).map_err(|e| e.to_string())?;
-    println!("{REPORT_MARKER}{json}");
-    Ok(())
+    let line = format!("{REPORT_MARKER}{json}\n");
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| e.to_string())
 }
 
 /// The major version named by a `PG_VERSION` file or a
@@ -285,6 +302,31 @@ mod tests {
         // a job that died before doing anything.
         let err = parse_report::<ProbeReport>("pg_upgrade: command not found\n").unwrap_err();
         assert!(err.contains(REPORT_MARKER), "{err}");
+    }
+
+    #[test]
+    fn a_report_that_landed_inside_a_log_line_is_still_found() {
+        // Verbatim from a CI failure: the agent's `staged 651 files` line
+        // was split by an unbuffered stderr, and the report arrived on
+        // stdout between its halves.
+        let logs = "pgpod-agent: staging 44 shared libraries\n\
+            pgpod-agent: pgpod-report:{\"version\":\"17\",\
+            \"bindir\":\"/pgdata/upgrade/old/usr/lib/postgresql/17/bin\",\
+            \"sharedir\":\"/pgdata/upgrade/old/usr/share/postgresql/17\",\
+            \"pkglibdir\":\"/pgdata/upgrade/old/usr/lib/postgresql/17/lib\",\
+            \"libDirs\":[\"/pgdata/upgrade/old/lib/x86_64-linux-gnu\"],\
+            \"files\":651,\"bytes\":84151209}\n\
+            staged 651 files, 80 MiB\n";
+        let report: StageReport = parse_report(logs).unwrap();
+        assert_eq!(report.version, "17");
+    }
+
+    #[test]
+    fn text_appended_after_a_report_is_ignored() {
+        let logs = "pgpod-report:{\"version\":\"17\",\"bindir\":\"/b\",\"sharedir\":\"/s\",\
+            \"pkglibdir\":\"/p\",\"libDirs\":[],\"files\":1,\"bytes\":2}pgpod-agent: done\n";
+        let report: StageReport = parse_report(logs).unwrap();
+        assert_eq!(report.files, 1);
     }
 
     #[test]
