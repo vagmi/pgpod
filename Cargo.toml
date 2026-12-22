@@ -53,13 +53,6 @@ dirs = "6"
 # rather than re-picking versions per crate.
 rusqlite = { version = "0.37", features = ["bundled"] }
 refinery = { version = "0.9", features = ["rusqlite"] }
-object_store = { version = "0.14", features = ["fs"] }
-url = "2"
-bytes = "1"
-# libzstd's C sources, like aws-lc-sys, compile for musl — verified for the
-# static agent build (ROADMAP Phase 2, "Derisked").
-zstd = "0.13"
-sha2 = "0.10"
 # pg_doorman's admin console authenticates with MD5 and nothing else
 # (ADR 05 §5), so the agent needs it to speak to its own pooler.
 md-5 = "0.10"

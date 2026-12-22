@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Rootless Podman client for pgpod: containers, volumes, networks, secrets"
 
 [dependencies]
-pgpod-core.workspace = true
 podman-api.workspace = true
 nix.workspace = true
 thiserror.workspace = true
@@ -19,6 +18,7 @@ futures.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+pgpod-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]

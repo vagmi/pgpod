@@ -422,7 +422,6 @@ async fn main() -> Result<()> {
         Command::Psql { cluster, database } => {
             // Never returns on success — it replaces this process.
             commands::psql(&cluster, database.as_deref())?;
-            unreachable!("exec replaces the process")
         }
     }
 
