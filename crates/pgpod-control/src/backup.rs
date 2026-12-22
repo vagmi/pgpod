@@ -362,6 +362,137 @@ impl Pgpod {
         })
     }
 
+    /// Restore a cluster onto a host that has never run it, using only its
+    /// manifest and its backup repository.
+    ///
+    /// Use this for disaster recovery, when the original host is gone. To
+    /// copy a cluster that this host already runs, use [`Self::restore`].
+    ///
+    /// The cluster keeps its original name, so clients can connect as
+    /// before. It also keeps its backup schedule, and continues archiving to
+    /// the same stanza on a new timeline. This works because a physical
+    /// restore preserves the PostgreSQL system identifier that the stanza
+    /// expects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses to run if the manifest has no backup destinations, or if the
+    /// host still has any of these from the cluster:
+    ///
+    /// * **A registry entry.** The cluster already exists here.
+    /// * **A data volume.** The agent skips the restore when it finds an
+    ///   existing PGDATA, so PostgreSQL would start on the old data.
+    /// * **Secrets.** pgpod would reuse them, but their passwords would not
+    ///   match the restored roles, so nothing could log in.
+    ///
+    /// # Which backup is restored
+    ///
+    /// pgBackRest chooses: the newest backup that finished by `at`, or the
+    /// newest overall if `at` is `None`. pgpod cannot look this up first,
+    /// because `pgbackrest info` needs an existing instance. It fills in the
+    /// report's backup label after the restore, if it can.
+    pub async fn restore_from_manifest(
+        &self,
+        manifest: &ClusterManifest,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+        image: Option<&str>,
+        wait: Duration,
+    ) -> Result<RestoreReport> {
+        let cluster = ClusterId::new(manifest.metadata.name.clone())
+            .map_err(|e| Error::Invalid(format!("manifest name: {e}")))?;
+
+        if !manifest.spec.backup.is_enabled() {
+            return Err(Error::Invalid(format!(
+                "{cluster}'s manifest has no spec.backup.destinations, so there \
+                 is no repository to restore from"
+            )));
+        }
+        if self.registry.cluster(&cluster)?.is_some() {
+            return Err(Error::Invalid(format!(
+                "{cluster} already exists on this host. A restore from the \
+                 manifest is for a host that has never run it; to restore a \
+                 copy beside it:\n\n  pgpod restore {cluster} --as <new-name>"
+            )));
+        }
+        for ordinal in 1..=manifest.spec.instances.max(1) {
+            let volume = cluster.instance(ordinal).volume_name();
+            if self.podman.volume(&volume).await?.is_some() {
+                return Err(Error::Invalid(format!(
+                    "volume {volume} already exists. pgpod would adopt it and \
+                     start whatever data it holds instead of restoring. If that \
+                     data is not wanted:\n\n  podman volume rm {volume}"
+                )));
+            }
+        }
+        let names = crate::SecretNames::for_cluster(&cluster);
+        let mut leftover = Vec::new();
+        for name in names.all() {
+            if self.podman.secret_exists(name).await? {
+                leftover.push(name.to_string());
+            }
+        }
+        if !leftover.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{} already exist on this host. They would be kept as they are, \
+                 and their passwords belong to no role in the backup, so the \
+                 restored cluster would be unreachable. Remove them first:\n\n  \
+                 podman secret rm {}",
+                leftover.join(", "),
+                leftover.join(" ")
+            )));
+        }
+
+        let mut target_manifest = manifest.clone();
+        if let Some(i) = image {
+            target_manifest.spec.image_name = i.trim().to_string();
+        }
+
+        let recovery = RecoveryBootstrap {
+            // Its own stanza: pgpod-backup leaves out a recovery stanza
+            // equal to the cluster's own, so the config has one section.
+            source_stanza: cluster.to_string(),
+            backup_label: None,
+            target_time: at.map(|t| t.to_rfc3339()),
+            destinations: manifest
+                .spec
+                .backup
+                .destinations
+                .iter()
+                .map(Destination::sanitized)
+                .collect(),
+        };
+
+        let report = self
+            .apply_with_bootstrap(
+                &target_manifest,
+                pgpod_core::Bootstrap::Recovery(recovery),
+                crate::ApplyOptions {
+                    wait,
+                    recreate: false,
+                },
+            )
+            .await?;
+
+        // Now there is an instance to run `pgbackrest info` beside. Best
+        // effort: the restore has happened either way, and the label is
+        // only for the operator's record.
+        let backup_label = match self.stanza_info(&cluster).await {
+            Ok(Some(info)) => info
+                .backup_for_target(at)
+                .map(|b| b.label.clone())
+                .unwrap_or_else(|| "chosen by pgBackRest".to_string()),
+            _ => "chosen by pgBackRest".to_string(),
+        };
+
+        Ok(RestoreReport {
+            source_cluster: cluster.to_string(),
+            target_cluster: cluster.to_string(),
+            backup_label,
+            target_time: at.map(|t| t.to_rfc3339()),
+            instances: report.instances,
+        })
+    }
+
     /// Run one pgBackRest command in a throwaway container.
     ///
     /// Returns the container's output on success, so a caller can parse it

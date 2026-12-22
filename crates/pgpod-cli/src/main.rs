@@ -135,13 +135,21 @@ enum Command {
     /// List the backups that are actually restorable.
     Backups { cluster: String },
 
-    /// Restore a cluster from its archive into a new one.
+    /// Restore a cluster from its archive into a new one — or, with
+    /// `--file`, bring back a cluster this host has never run, under its
+    /// own name (disaster recovery onto a rebuilt host).
     Restore {
         /// Cluster to restore *from*.
-        cluster: String,
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        cluster: Option<String>,
         /// Name for the restored cluster. Must not already exist.
-        #[arg(long = "as")]
-        target: String,
+        #[arg(long = "as", required_unless_present = "file", conflicts_with = "file")]
+        target: Option<String>,
+        /// Restore the cluster this manifest describes, from its own
+        /// repository, under its own name. For a host with no trace of it:
+        /// no registry entry, data volume or secrets (each is refused).
+        #[arg(short = 'f', long = "file")]
+        file: Option<String>,
         /// Point in time to recover to, RFC 3339, e.g.
         /// `2026-09-04T10:00:00Z`. Omit to replay everything available.
         #[arg(long)]
@@ -331,17 +339,37 @@ async fn main() -> Result<()> {
         }
         Command::Backups { cluster } => emit(commands::backups(&cluster).await?, format),
         Command::Restore {
+            file: Some(path),
+            at,
+            image,
+            wait,
+            ..
+        } => emit(
+            commands::restore_from_manifest(&path, at.as_deref(), image.as_deref(), wait).await?,
+            format,
+        ),
+        Command::Restore {
             cluster,
             target,
             at,
             image,
             wait,
+            file: None,
+        } => {
+            // clap guarantees both without --file.
+            let (Some(cluster), Some(target)) = (cluster, target) else {
+                unreachable!("clap requires <cluster> and --as unless --file is given")
+            };
+            emit(
+                commands::restore(&cluster, &target, at.as_deref(), image.as_deref(), wait).await?,
+                format,
+            )
         }
         // `fork` is `restore` with the target defaulting to now — paagan's
         // fork command, generalized from a local directory to object
         // storage (ADR 01 §5). One implementation, two names, because the
         // second name is what people reach for.
-        | Command::Fork {
+        Command::Fork {
             cluster,
             target,
             at,

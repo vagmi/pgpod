@@ -243,6 +243,17 @@ impl CommandOutput for RestoreReport {
     }
 }
 
+fn parse_restore_time(at: Option<&str>) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    at.map(|raw| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .with_context(|| {
+                format!("{raw:?} is not an RFC 3339 timestamp — try 2026-09-04T10:00:00Z")
+            })
+    })
+    .transpose()
+}
+
 pub async fn restore(
     source: &str,
     target: &str,
@@ -253,19 +264,7 @@ pub async fn restore(
     let source_id = ClusterId::new(source.to_string())?;
     let target_id = ClusterId::new(target.to_string())?;
 
-    let at = match at {
-        None => None,
-        Some(raw) => Some(
-            chrono::DateTime::parse_from_rfc3339(raw)
-                .map(|t| t.with_timezone(&chrono::Utc))
-                .with_context(|| {
-                    format!(
-                        "{raw:?} is not an RFC 3339 timestamp — try \
-                         2026-09-04T10:00:00Z"
-                    )
-                })?,
-        ),
-    };
+    let at = parse_restore_time(at)?;
 
     let pgpod = Pgpod::open()?;
     Ok(pgpod
@@ -276,6 +275,29 @@ pub async fn restore(
             image,
             Duration::from_secs(wait_secs),
         )
+        .await?)
+}
+
+/// `pgpod restore --file`: bring back a cluster this host has never run,
+/// under its own name, from the repository its manifest names.
+pub async fn restore_from_manifest(
+    path: &str,
+    at: Option<&str>,
+    image: Option<&str>,
+    wait_secs: u64,
+) -> Result<RestoreReport> {
+    let yaml =
+        std::fs::read_to_string(path).with_context(|| format!("could not read manifest {path}"))?;
+    let manifest = match Manifest::from_yaml(&yaml)
+        .with_context(|| format!("{path} is not a valid pgpod manifest"))?
+    {
+        Manifest::Cluster(m) => m,
+        Manifest::Pooler(_) => bail!("{path} is a Pooler; only a Cluster can be restored"),
+    };
+    let at = parse_restore_time(at)?;
+    let pgpod = Pgpod::open()?;
+    Ok(pgpod
+        .restore_from_manifest(&manifest, at, image, Duration::from_secs(wait_secs))
         .await?)
 }
 

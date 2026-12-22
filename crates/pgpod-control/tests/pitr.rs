@@ -830,3 +830,171 @@ async fn a_restore_without_the_source_secrets_rotates_the_roles() {
         .remove_volume_destroying_data(&archive_volume)
         .await;
 }
+
+/// **Disaster recovery onto a rebuilt host, under the cluster's own name.**
+///
+/// The host is gone: no registry entry, no data volume, no secrets. All
+/// that survives is the repository and the manifest. `restore` cannot help
+/// there — it reads the source from the registry, and it refuses to keep
+/// the name — so `restore_from_manifest` is the path.
+///
+/// Simulated on one podman host by purging the cluster (which removes its
+/// container, volume, secrets and registry row, but never the repository)
+/// and restoring through a **second** `Pgpod` with its own empty registry,
+/// which is what a rebuilt host's pgpod is.
+///
+/// Asserts the four things that make it a recovery rather than a copy:
+/// the rows (including one that only existed in archived WAL), the same
+/// name, the same system identifier, and archiving resuming into the
+/// *original* stanza — a backup there succeeds, which pgBackRest only
+/// allows when the identifiers match. And that the guards refuse a host
+/// that still has the cluster.
+#[tokio::test]
+async fn a_cluster_comes_back_under_its_own_name_on_a_fresh_host() {
+    let lost_host = tempfile::tempdir().expect("tempdir");
+    let rebuilt_host = tempfile::tempdir().expect("tempdir");
+    let pg = pgpod(lost_host.path());
+
+    let suffix = std::process::id() % 100_000;
+    let name = format!("d{suffix}");
+    let archive_volume = format!("pgpod-{name}-archive");
+    let cluster = ClusterId::new(name.clone()).unwrap();
+    let m = manifest(&name, &archive_volume);
+
+    let _ = pg.delete(&cluster, true).await;
+    let _ = pg
+        .podman_client()
+        .remove_volume_destroying_data(&archive_volume)
+        .await;
+
+    pg.apply(&m, READY_TIMEOUT).await.expect("apply");
+    let instance = format!("{name}-1");
+    sql(
+        &pg,
+        &instance,
+        "appdb",
+        "CREATE TABLE t (id int primary key)",
+    )
+    .await;
+    sql(&pg, &instance, "appdb", "INSERT INTO t VALUES (1)").await;
+    pg.backup(&cluster, BACKUP_TIMEOUT).await.expect("backup");
+    // Row 2 is in no base backup — only in WAL, which recovery must replay.
+    sql(&pg, &instance, "appdb", "INSERT INTO t VALUES (2)").await;
+    sql(&pg, &instance, "postgres", "SELECT pg_switch_wal()").await;
+    wait_for_archiver(&pg, &instance).await;
+    let system_id = sql(
+        &pg,
+        &instance,
+        "postgres",
+        "SELECT system_identifier FROM pg_control_system()",
+    )
+    .await;
+
+    // The host is lost. The repository (in its own volume) survives.
+    pg.delete(&cluster, true).await.expect("purge the source");
+
+    let fresh = pgpod(rebuilt_host.path());
+    let report = fresh
+        .restore_from_manifest(&m, None, None, READY_TIMEOUT)
+        .await
+        .expect("restore onto a host that has never run the cluster");
+    assert_eq!(report.target_cluster, name, "it keeps its own name");
+    assert_ne!(
+        report.backup_label, "chosen by pgBackRest",
+        "the report names the backup once the cluster is up"
+    );
+
+    assert_eq!(
+        sql(&fresh, &instance, "appdb", "SELECT count(*) FROM t").await,
+        "2",
+        "the base backup's row and the WAL-only row are both back"
+    );
+    assert_eq!(
+        sql(
+            &fresh,
+            &instance,
+            "postgres",
+            "SELECT system_identifier FROM pg_control_system()",
+        )
+        .await,
+        system_id,
+        "a physical restore keeps the system identifier"
+    );
+
+    // Reachable with the credentials pgpod generated (the old ones never
+    // reached this host), over TCP where `peer` cannot hide a mismatch.
+    let password = sql(
+        &fresh,
+        &instance,
+        "postgres",
+        &format!("SELECT pg_read_file('{}')", container::SECRET_APP_OWNER),
+    )
+    .await;
+    let id: pgpod_core::InstanceId = instance.parse().expect("instance id");
+    let out = fresh
+        .running_container(&id)
+        .await
+        .expect("restored instance running")
+        .exec(
+            &ExecSpec::new([
+                "psql",
+                "-X",
+                "-tA",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "app",
+                "-d",
+                "appdb",
+                "-c",
+                "SELECT current_user",
+            ])
+            .env("PGPASSWORD", password.trim()),
+        )
+        .await
+        .expect("exec psql");
+    assert!(
+        out.success() && out.stdout.trim() == "app",
+        "not reachable with the rotated credentials: {}{}",
+        out.stdout.trim(),
+        out.stderr.trim()
+    );
+
+    // Archiving resumed into the original stanza: pgBackRest refuses a
+    // backup whose system identifier does not match the stanza's.
+    sql(&fresh, &instance, "appdb", "INSERT INTO t VALUES (3)").await;
+    fresh
+        .backup(&cluster, BACKUP_TIMEOUT)
+        .await
+        .expect("a backup into the original stanza after the restore");
+
+    // The guards. The cluster is registered here now.
+    let err = fresh
+        .restore_from_manifest(&m, None, None, READY_TIMEOUT)
+        .await
+        .expect_err("refused while the cluster exists on this host");
+    assert!(
+        err.to_string().contains("already exists on this host"),
+        "{err}"
+    );
+
+    // A third host that has the cluster's secrets but no registry entry:
+    // the secrets would survive with passwords no restored role has.
+    let stale = tempfile::tempdir().expect("tempdir");
+    let third = pgpod(stale.path());
+    let err = third
+        .restore_from_manifest(&m, None, None, READY_TIMEOUT)
+        .await
+        .expect_err("refused while the volume and secrets are still here");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("already exists") && msg.contains("pgdata"),
+        "the leftover data volume is named in the refusal: {msg}"
+    );
+
+    let _ = fresh.delete(&cluster, true).await;
+    let _ = fresh
+        .podman_client()
+        .remove_volume_destroying_data(&archive_volume)
+        .await;
+}
